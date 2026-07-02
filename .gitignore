@@ -1,0 +1,7 @@
+*
+!.gitignore
+!README.md
+!scrcpy-gui.ps1
+!scrcpy-gui.bat
+!scrcpy-wireless.bat
+!scrcpy-gui-help.md
