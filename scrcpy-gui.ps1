@@ -290,18 +290,33 @@ function Open-HardKeyboardSettings {
     Add-Log "已请求打开手机物理键盘设置：$($device.Serial)"
 }
 
-function Send-PinUnlock {
-    $pin = $txtPin.Text.Trim()
-    if ([string]::IsNullOrWhiteSpace($pin)) {
-        Add-Log "请先输入 PIN。"
+function ConvertTo-AdbInputText {
+    param([string]$Text)
+
+    $builder = New-Object System.Text.StringBuilder
+    foreach ($char in $Text.ToCharArray()) {
+        $value = [int][char]$char
+        if ($char -eq " ") {
+            [void]$builder.Append("%s")
+        } elseif (($value -ge 48 -and $value -le 57) -or ($value -ge 65 -and $value -le 90) -or ($value -ge 97 -and $value -le 122) -or $char -eq "." -or $char -eq "_" -or $char -eq "-") {
+            [void]$builder.Append($char)
+        } else {
+            [void]$builder.Append("\")
+            [void]$builder.Append($char)
+        }
+    }
+
+    return $builder.ToString()
+}
+
+function Send-LockPassword {
+    $password = $txtPin.Text
+    if ([string]::IsNullOrEmpty($password)) {
+        Add-Log "请先输入锁屏密码。"
         return
     }
 
-    if ($pin -notmatch '^\d+$') {
-        Add-Log "PIN 只支持数字。"
-        $txtPin.Clear()
-        return
-    }
+    $adbText = ConvertTo-AdbInputText $password
 
     Refresh-Status
     $device = Get-SelectedDevice
@@ -310,15 +325,15 @@ function Send-PinUnlock {
         return
     }
 
-    Add-Log "向设备输入 PIN：$($device.Serial)"
-    $output = Invoke-Adb @("-s", $device.Serial, "shell", "input", "text", $pin)
+    Add-Log "向设备输入锁屏密码：$($device.Serial)"
+    $output = Invoke-Adb @("-s", $device.Serial, "shell", "input", "text", $adbText)
     if ($output) { Add-Log $output }
 
     $output = Invoke-Adb @("-s", $device.Serial, "shell", "input", "keyevent", "66")
     if ($output) { Add-Log $output }
 
     $txtPin.Clear()
-    Add-Log "已发送 PIN 并按 Enter。"
+    Add-Log "已发送锁屏密码并按 Enter。"
 }
 
 function Get-WindowUnderCursor {
@@ -750,7 +765,7 @@ $grpOther.Controls.Add($btnHardKeyboardSettings)
 $lblPin = New-Object System.Windows.Forms.Label
 $lblPin.Location = New-Object System.Drawing.Point(16, 58)
 $lblPin.Size = New-Object System.Drawing.Size(70, 24)
-$lblPin.Text = "锁屏 PIN"
+$lblPin.Text = "锁屏密码"
 $grpOther.Controls.Add($lblPin)
 
 $txtPin = New-Object System.Windows.Forms.TextBox
@@ -762,7 +777,7 @@ $grpOther.Controls.Add($txtPin)
 $btnSendPin = New-Object System.Windows.Forms.Button
 $btnSendPin.Location = New-Object System.Drawing.Point(235, 53)
 $btnSendPin.Size = New-Object System.Drawing.Size(105, 28)
-$btnSendPin.Text = "输入 PIN"
+$btnSendPin.Text = "确定"
 $grpOther.Controls.Add($btnSendPin)
 
 $grpLog = New-Object System.Windows.Forms.GroupBox
@@ -806,12 +821,12 @@ $btnHardKeyboardSettings.Add_Click({
 })
 
 $btnSendPin.Add_Click({
-    Send-PinUnlock
+    Send-LockPassword
 })
 
 $txtPin.Add_KeyDown({
     if ($_.KeyCode -eq [System.Windows.Forms.Keys]::Enter) {
-        Send-PinUnlock
+        Send-LockPassword
         $_.SuppressKeyPress = $true
     }
 })
@@ -963,7 +978,7 @@ $lstDevices.Add_SelectedIndexChanged({
 $form.Add_Shown({
     Refresh-Status
     Add-Log "就绪。"
-    Add-Log "画面能显示但不能控制时，点右上角“控制失败？”。"
+    Add-Log "画面能显示但不能控制时，点右上角 '控制失败？' 按钮。"
 })
 
 $mouseImeTimer = New-Object System.Windows.Forms.Timer
