@@ -7,6 +7,50 @@ $BaseDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $AdbPath = Join-Path $BaseDir "adb.exe"
 $ScrcpyPath = Join-Path $BaseDir "scrcpy.exe"
 
+if (-not ("ScrcpyGui.NativeMethods" -as [type])) {
+Add-Type -TypeDefinition @"
+using System;
+using System.Runtime.InteropServices;
+
+namespace ScrcpyGui {
+    public struct POINT {
+        public int X;
+        public int Y;
+    }
+
+    public static class NativeMethods {
+        [DllImport("user32.dll")]
+        public static extern bool GetCursorPos(out POINT point);
+
+        [DllImport("user32.dll")]
+        public static extern IntPtr WindowFromPoint(POINT point);
+
+        [DllImport("user32.dll")]
+        public static extern IntPtr GetAncestor(IntPtr hwnd, uint flags);
+
+        [DllImport("user32.dll")]
+        public static extern uint GetWindowThreadProcessId(IntPtr hwnd, out uint processId);
+
+        [DllImport("user32.dll")]
+        public static extern IntPtr GetKeyboardLayout(uint threadId);
+
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        public static extern IntPtr LoadKeyboardLayout(string layoutId, uint flags);
+
+        [DllImport("user32.dll")]
+        public static extern bool PostMessage(IntPtr hwnd, uint message, IntPtr wParam, IntPtr lParam);
+    }
+}
+"@
+}
+
+$script:EnglishKeyboardLayout = [ScrcpyGui.NativeMethods]::LoadKeyboardLayout("00000409", 1)
+$script:MouseWasInScrcpy = $false
+$script:InputRestoreLayout = [IntPtr]::Zero
+$script:InputRestoreWindow = [IntPtr]::Zero
+$script:LastComputerWindow = [IntPtr]::Zero
+$script:LastComputerLayout = [IntPtr]::Zero
+
 function Join-ProcessArguments {
     param([string[]]$Arguments)
 
@@ -233,6 +277,140 @@ Injecting input events requires INJECT_EVENTS permission
     ) | Out-Null
 }
 
+function Open-HardKeyboardSettings {
+    Refresh-Status
+    $device = Get-SelectedDevice
+    if (-not $device -or $device.State -ne "device") {
+        Add-Log "请先连接并选中一台在线设备。"
+        return
+    }
+
+    $output = Invoke-Adb @("-s", $device.Serial, "shell", "am", "start", "-a", "android.settings.HARD_KEYBOARD_SETTINGS")
+    if ($output) { Add-Log $output }
+    Add-Log "已请求打开手机物理键盘设置：$($device.Serial)"
+}
+
+function Send-PinUnlock {
+    $pin = $txtPin.Text.Trim()
+    if ([string]::IsNullOrWhiteSpace($pin)) {
+        Add-Log "请先输入 PIN。"
+        return
+    }
+
+    if ($pin -notmatch '^\d+$') {
+        Add-Log "PIN 只支持数字。"
+        $txtPin.Clear()
+        return
+    }
+
+    Refresh-Status
+    $device = Get-SelectedDevice
+    if (-not $device -or $device.State -ne "device") {
+        Add-Log "请先连接并选中一台在线设备。"
+        return
+    }
+
+    Add-Log "向设备输入 PIN：$($device.Serial)"
+    $output = Invoke-Adb @("-s", $device.Serial, "shell", "input", "text", $pin)
+    if ($output) { Add-Log $output }
+
+    $output = Invoke-Adb @("-s", $device.Serial, "shell", "input", "keyevent", "66")
+    if ($output) { Add-Log $output }
+
+    $txtPin.Clear()
+    Add-Log "已发送 PIN 并按 Enter。"
+}
+
+function Get-WindowUnderCursor {
+    $point = New-Object ScrcpyGui.POINT
+    if (-not [ScrcpyGui.NativeMethods]::GetCursorPos([ref]$point)) {
+        return [IntPtr]::Zero
+    }
+
+    $childWindow = [ScrcpyGui.NativeMethods]::WindowFromPoint($point)
+    if ($childWindow -eq [IntPtr]::Zero) {
+        return [IntPtr]::Zero
+    }
+
+    return [ScrcpyGui.NativeMethods]::GetAncestor($childWindow, 2)
+}
+
+function Test-ScrcpyWindow {
+    param([IntPtr]$Window)
+
+    if ($Window -eq [IntPtr]::Zero) { return $false }
+
+    [uint32]$processId = 0
+    [void][ScrcpyGui.NativeMethods]::GetWindowThreadProcessId($Window, [ref]$processId)
+    if ($processId -le 0) { return $false }
+
+    try {
+        $process = Get-Process -Id $processId -ErrorAction Stop
+        return ($process.ProcessName -eq "scrcpy")
+    } catch {
+        return $false
+    }
+}
+
+function Get-WindowKeyboardLayout {
+    param([IntPtr]$Window)
+
+    if ($Window -eq [IntPtr]::Zero) { return [IntPtr]::Zero }
+
+    [uint32]$processId = 0
+    $threadId = [ScrcpyGui.NativeMethods]::GetWindowThreadProcessId($Window, [ref]$processId)
+    if ($threadId -eq 0) { return [IntPtr]::Zero }
+
+    return [ScrcpyGui.NativeMethods]::GetKeyboardLayout($threadId)
+}
+
+function Request-WindowKeyboardLayout {
+    param(
+        [IntPtr]$Window,
+        [IntPtr]$Layout
+    )
+
+    if ($Window -eq [IntPtr]::Zero -or $Layout -eq [IntPtr]::Zero) { return }
+    [void][ScrcpyGui.NativeMethods]::PostMessage($Window, 0x0050, [IntPtr]::Zero, $Layout)
+}
+
+function Update-MouseInputLanguage {
+    if (-not $chkMouseEnglishInput.Checked) { return }
+    if ($script:EnglishKeyboardLayout -eq [IntPtr]::Zero) { return }
+
+    $window = Get-WindowUnderCursor
+    $isInScrcpy = Test-ScrcpyWindow $window
+
+    if ($isInScrcpy -and -not $script:MouseWasInScrcpy) {
+        $script:InputRestoreWindow = $window
+        if ($script:LastComputerLayout -ne [IntPtr]::Zero) {
+            $script:InputRestoreLayout = $script:LastComputerLayout
+        } else {
+            $script:InputRestoreLayout = Get-WindowKeyboardLayout $window
+        }
+        Request-WindowKeyboardLayout $window $script:EnglishKeyboardLayout
+        $script:MouseWasInScrcpy = $true
+        return
+    }
+
+    if (-not $isInScrcpy -and $script:MouseWasInScrcpy) {
+        Request-WindowKeyboardLayout $script:InputRestoreWindow $script:InputRestoreLayout
+        Request-WindowKeyboardLayout $window $script:InputRestoreLayout
+        $script:MouseWasInScrcpy = $false
+        $script:InputRestoreWindow = [IntPtr]::Zero
+        $script:InputRestoreLayout = [IntPtr]::Zero
+        return
+    }
+
+    if (-not $isInScrcpy -and $window -ne [IntPtr]::Zero) {
+        $layout = Get-WindowKeyboardLayout $window
+        if ($layout -ne [IntPtr]::Zero) {
+            $script:LastComputerWindow = $window
+            $script:LastComputerLayout = $layout
+        }
+    }
+}
+
 function Get-ScrcpyArgs {
     param([string]$Serial)
 
@@ -262,7 +440,7 @@ function Get-ScrcpyArgs {
 
     if ($chkNoAudio.Checked) { $args += "--no-audio" }
     if ($chkTurnOff.Checked) { $args += "--turn-screen-off" }
-    if ($chkUhidControl.Checked) { $args += @("--mouse=uhid", "--keyboard=uhid") }
+    if ($chkUhidControl.Checked) { $args += "--keyboard=uhid" }
     if ($chkAlwaysTop.Checked) { $args += "--always-on-top" }
     if ($chkShowTouches.Checked) { $args += "--show-touches" }
     if ($chkStayAwake.Checked) { $args += "--stay-awake" }
@@ -353,8 +531,8 @@ function Enable-Wireless {
 $form = New-Object System.Windows.Forms.Form
 $form.Text = "scrcpy 可视化控制台"
 $form.StartPosition = "CenterScreen"
-$form.Size = New-Object System.Drawing.Size(760, 610)
-$form.MinimumSize = New-Object System.Drawing.Size(720, 560)
+$form.Size = New-Object System.Drawing.Size(760, 700)
+$form.MinimumSize = New-Object System.Drawing.Size(720, 650)
 $form.Font = New-Object System.Drawing.Font("Microsoft YaHei UI", 9)
 
 $lblMode = New-Object System.Windows.Forms.Label
@@ -461,7 +639,7 @@ $grpConn.Controls.Add($btnStop)
 
 $grpOptions = New-Object System.Windows.Forms.GroupBox
 $grpOptions.Location = New-Object System.Drawing.Point(18, 282)
-$grpOptions.Size = New-Object System.Drawing.Size(707, 126)
+$grpOptions.Size = New-Object System.Drawing.Size(707, 112)
 $grpOptions.Text = "画面参数"
 $form.Controls.Add($grpOptions)
 
@@ -538,20 +716,57 @@ $chkStayAwake.Size = New-Object System.Drawing.Size(105, 24)
 $chkStayAwake.Text = "保持亮屏"
 $grpOptions.Controls.Add($chkStayAwake)
 
-$chkUhidControl = New-Object System.Windows.Forms.CheckBox
-$chkUhidControl.Location = New-Object System.Drawing.Point(570, 76)
-$chkUhidControl.Size = New-Object System.Drawing.Size(115, 24)
-$chkUhidControl.Text = "兼容控制"
-$grpOptions.Controls.Add($chkUhidControl)
-
 $chkSmoothMode = New-Object System.Windows.Forms.CheckBox
-$chkSmoothMode.Location = New-Object System.Drawing.Point(16, 100)
+$chkSmoothMode.Location = New-Object System.Drawing.Point(570, 76)
 $chkSmoothMode.Size = New-Object System.Drawing.Size(115, 24)
 $chkSmoothMode.Text = "丝滑模式"
 $grpOptions.Controls.Add($chkSmoothMode)
 
+$grpOther = New-Object System.Windows.Forms.GroupBox
+$grpOther.Location = New-Object System.Drawing.Point(18, 408)
+$grpOther.Size = New-Object System.Drawing.Size(707, 92)
+$grpOther.Text = "其他设置"
+$form.Controls.Add($grpOther)
+
+$chkUhidControl = New-Object System.Windows.Forms.CheckBox
+$chkUhidControl.Location = New-Object System.Drawing.Point(16, 24)
+$chkUhidControl.Size = New-Object System.Drawing.Size(115, 24)
+$chkUhidControl.Text = "键盘兼容"
+$grpOther.Controls.Add($chkUhidControl)
+
+$chkMouseEnglishInput = New-Object System.Windows.Forms.CheckBox
+$chkMouseEnglishInput.Location = New-Object System.Drawing.Point(150, 24)
+$chkMouseEnglishInput.Size = New-Object System.Drawing.Size(180, 24)
+$chkMouseEnglishInput.Text = "鼠标进手机切英文"
+$chkMouseEnglishInput.Checked = $false
+$grpOther.Controls.Add($chkMouseEnglishInput)
+
+$btnHardKeyboardSettings = New-Object System.Windows.Forms.Button
+$btnHardKeyboardSettings.Location = New-Object System.Drawing.Point(520, 20)
+$btnHardKeyboardSettings.Size = New-Object System.Drawing.Size(160, 26)
+$btnHardKeyboardSettings.Text = "物理键盘设置"
+$grpOther.Controls.Add($btnHardKeyboardSettings)
+
+$lblPin = New-Object System.Windows.Forms.Label
+$lblPin.Location = New-Object System.Drawing.Point(16, 58)
+$lblPin.Size = New-Object System.Drawing.Size(70, 24)
+$lblPin.Text = "锁屏 PIN"
+$grpOther.Controls.Add($lblPin)
+
+$txtPin = New-Object System.Windows.Forms.TextBox
+$txtPin.Location = New-Object System.Drawing.Point(88, 55)
+$txtPin.Size = New-Object System.Drawing.Size(130, 25)
+$txtPin.UseSystemPasswordChar = $true
+$grpOther.Controls.Add($txtPin)
+
+$btnSendPin = New-Object System.Windows.Forms.Button
+$btnSendPin.Location = New-Object System.Drawing.Point(235, 53)
+$btnSendPin.Size = New-Object System.Drawing.Size(105, 28)
+$btnSendPin.Text = "输入 PIN"
+$grpOther.Controls.Add($btnSendPin)
+
 $grpLog = New-Object System.Windows.Forms.GroupBox
-$grpLog.Location = New-Object System.Drawing.Point(18, 422)
+$grpLog.Location = New-Object System.Drawing.Point(18, 514)
 $grpLog.Size = New-Object System.Drawing.Size(707, 135)
 $grpLog.Text = "日志"
 $form.Controls.Add($grpLog)
@@ -583,6 +798,35 @@ $chkSmoothMode.Add_CheckedChanged({
         $chkTurnOff.Checked = $false
         $chkStayAwake.Checked = $true
         Add-Log "已应用丝滑模式：亮屏、1280、12M、60fps、保持亮屏。"
+    }
+})
+
+$btnHardKeyboardSettings.Add_Click({
+    Open-HardKeyboardSettings
+})
+
+$btnSendPin.Add_Click({
+    Send-PinUnlock
+})
+
+$txtPin.Add_KeyDown({
+    if ($_.KeyCode -eq [System.Windows.Forms.Keys]::Enter) {
+        Send-PinUnlock
+        $_.SuppressKeyPress = $true
+    }
+})
+
+$chkMouseEnglishInput.Add_CheckedChanged({
+    if ($chkMouseEnglishInput.Checked) {
+        Add-Log "已开启：鼠标进入 scrcpy 窗口时切英文，离开后尝试恢复。"
+    } else {
+        if ($script:MouseWasInScrcpy) {
+            Request-WindowKeyboardLayout $script:InputRestoreWindow $script:InputRestoreLayout
+            $script:MouseWasInScrcpy = $false
+            $script:InputRestoreWindow = [IntPtr]::Zero
+            $script:InputRestoreLayout = [IntPtr]::Zero
+        }
+        Add-Log "已关闭：鼠标进手机切英文。"
     }
 })
 
@@ -721,5 +965,12 @@ $form.Add_Shown({
     Add-Log "就绪。"
     Add-Log "画面能显示但不能控制时，点右上角“控制失败？”。"
 })
+
+$mouseImeTimer = New-Object System.Windows.Forms.Timer
+$mouseImeTimer.Interval = 250
+$mouseImeTimer.Add_Tick({
+    Update-MouseInputLanguage
+})
+$mouseImeTimer.Start()
 
 [void][System.Windows.Forms.Application]::Run($form)
